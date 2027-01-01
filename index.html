@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kiosk Absensi Santri</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <style>
+    body { font-family: sans-serif; text-align: center; margin: 0; padding: 12px; background: #f4f6f8; }
+    video { width: 100%; max-width: 400px; border-radius: 12px; background: #000; transform: scaleX(-1); }
+    .panel { background: #fff; max-width: 400px; margin: 12px auto; padding: 12px; border-radius: 12px; box-shadow: 0 2px 6px rgba(0,0,0,0.08); }
+    input, select, button { width: 100%; padding: 10px; margin-top: 8px; border-radius: 8px; border: 1px solid #ccc; box-sizing: border-box; font-size: 15px; }
+    button { background: #16a34a; color: #fff; border: none; font-weight: bold; }
+    #status { margin-top: 10px; font-weight: bold; color: #1e293b; }
+  </style>
+</head>
+<body>
+  <h2>Absensi Wajah Pondok</h2>
+  <video id="video" autoplay muted playsinline></video>
+  <div id="status">Memuat kamera & model AI...</div>
+
+  <div class="panel">
+    <select id="sesi">
+      <option value="Subuh">Sesi Subuh</option>
+      <option value="Sekolah">Sesi Sekolah</option>
+      <option value="Ngaji">Sesi Ngaji</option>
+    </select>
+    <hr />
+    <strong>Daftarkan Santri Baru</strong>
+    <input id="nama" placeholder="Nama lengkap santri" />
+    <input id="kelas" placeholder="Kelas / Kamar" />
+    <button onclick="daftarSantri()">Simpan Wajah Santri</button>
+  </div>
+
+  <script>
+    const SUPABASE_URL = 'https://wxnfcvbjpjcdwwyubeld.supabase.co';
+    const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Ind4bmZjdmJqcGpjZHd3eXViZWxkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg2NjYxNjYsImV4cCI6MjExNDI0MjE2Nn0.Qk2fPJ0eIfhXpS_FfZSdA5ehh0U98xFHO0_O9w_jlSY';
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    const video = document.getElementById('video');
+    const statusEl = document.getElementById('status');
+    let faceMatcher = null;
+    let terakhirAbsen = {}; // cegah double-absen dalam 60 detik
+
+    async function mulai() {
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri('./models'),
+        faceapi.nets.faceLandmark68Net.loadFromUri('./models'),
+        faceapi.nets.faceRecognitionNet.loadFromUri('./models')
+      ]);
+
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+      video.srcObject = stream;
+
+      await muatDataSantri();
+      setInterval(cekWajah, 1500); // pindai tiap 1,5 detik
+    }
+
+    async function muatDataSantri() {
+      const { data, error } = await sb.from('santri').select('id, nama, face_descriptor');
+      if (error || !data || data.length === 0) {
+        statusEl.textContent = 'Belum ada data santri. Silakan daftar di bawah.';
+        return;
+      }
+      const labeled = data.map(s =>
+        new faceapi.LabeledFaceDescriptors(
+          `${s.id}|${s.nama}`,
+          [new Float32Array(s.face_descriptor)]
+        )
+      );
+      faceMatcher = new faceapi.FaceMatcher(labeled, 0.5);
+      statusEl.textContent = `Siap! ${data.length} santri dimuat.`;
+    }
+
+    async function daftarSantri() {
+      const nama = document.getElementById('nama').value.trim();
+      const kelas = document.getElementById('kelas').value.trim();
+      if (!nama) return alert('Isi nama santri dulu.');
+
+      statusEl.textContent = 'Merekam wajah...';
+      const det = await faceapi
+        .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+      if (!det) return alert('Wajah tidak terdeteksi, pastikan cahaya cukup.');
+
+      const { error } = await sb.from('santri').insert({
+        nama,
+        kelas_kamar: kelas,
+        face_descriptor: Array.from(det.descriptor)
+      });
+
+      if (error) return alert('Gagal simpan: ' + error.message);
+      alert(`Santri ${nama} berhasil didaftarkan!`);
+      document.getElementById('nama').value = '';
+      document.getElementById('kelas').value = '';
+      await muatDataSantri();
+    }
+
+    async function cekWajah() {
+      if (!faceMatcher) return;
+      const det = await faceapi
+        .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions())
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+      if (!det) return;
+      const match = faceMatcher.findBestMatch(det.descriptor);
+      if (match.label === 'unknown') {
+        statusEl.textContent = 'Wajah belum terdaftar.';
+        return;
+      }
+
+      const [santriId, nama] = match.label.split('|');
+      const now = Date.now();
+      if (terakhirAbsen[santriId] && now - terakhirAbsen[santriId] < 60000) return;
+
+      terakhirAbsen[santriId] = now;
+      const sesi = document.getElementById('sesi').value;
+      statusEl.textContent = `✅ ${nama} tercatat hadir (${sesi})`;
+
+      await sb.from('absensi').insert({ santri_id: santriId, sesi });
+    }
+
+    window.addEventListener('load', () => setTimeout(mulai, 500));
+  </script>
+</body>
+</html>
